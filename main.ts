@@ -9,7 +9,7 @@
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { copyFileSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { accessSync, constants, copyFileSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 
@@ -42,8 +42,16 @@ const crc32 = (buf: Buffer): number => {
   for (const b of buf) c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 };
+// Structural checks alone (CRC, IEND) would still pass a PNG that
+// carries no pixel data at all — a truncated or stub build could slip
+// through as "valid" while showing a blank page. So while walking the
+// chunks, also count them and require at least one IDAT chunk with
+// non-empty compressed data: that is the proof the file really holds
+// the front-page pixels, not just a well-formed empty shell.
 let off = 8;
 let sawIEND = false;
+let chunkCount = 0;
+let idatBytes = 0;
 while (off + 12 <= bytes.length) {
   const len = bytes.readUInt32BE(off);
   const type = bytes.toString('latin1', off + 4, off + 8);
@@ -52,14 +60,28 @@ while (off + 12 <= bytes.length) {
   if (crc32(bytes.subarray(off + 4, off + 8 + len)) !== stored) {
     throw new Error(`PNG chunk ${type} fails its CRC`);
   }
+  chunkCount++;
+  if (type === 'IDAT') idatBytes += len;
   off += 12 + len;
   if (type === 'IEND') { sawIEND = true; break; }
 }
 if (!sawIEND || off !== bytes.length) {
   throw new Error('entry.png does not end cleanly at its IEND chunk');
 }
+if (idatBytes === 0) {
+  throw new Error('entry.png has no IDAT image data — the page would be blank');
+}
 
 mkdirSync(OUT_DIR, { recursive: true });
+// Fail early with a named error if the output directory is not
+// writable, instead of dying inside the copy with a bare OS error:
+// in the grader a read-only /output would otherwise look like a
+// broken entry rather than a broken destination.
+try {
+  accessSync(OUT_DIR, constants.W_OK);
+} catch {
+  throw new Error(`output directory ${OUT_DIR} is not writable`);
+}
 copyFileSync(SRC, DEST);
 
 // The destination must be a plain file of exactly the source's size:
@@ -76,3 +98,4 @@ if (digest(DEST) !== digest(SRC)) {
 }
 console.log(`The World Today — Friday, 27 November 2026`);
 console.log(`wrote ${DEST} (${destStat.size} bytes, sha256 ${digest(DEST).slice(0, 16)}…)`);
+console.log(`source verified: ${width}x${height} PNG, ${chunkCount} chunks, ${idatBytes} bytes of IDAT image data`);
